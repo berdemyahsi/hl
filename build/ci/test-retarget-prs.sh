@@ -9,6 +9,19 @@ export test_dir
 
 gh() {
     case "$1 $2" in
+        'api --paginate')
+            if [[ "$3" == repos/owner/hl/issues/13/events ]]; then
+                jq -n -r --arg event "${EVENT:-closed}" '[{event:$event}]' | jq -r "$5"
+                return 0
+            fi
+            if [[ "$3" == repos/owner/hl/issues/13/comments ]]; then
+                if [[ ! -f "$test_dir/notice" ]]; then echo '[]' > "$test_dir/notice"; fi
+                jq -r "$5" "$test_dir/notice"
+                return 0
+            fi
+            [[ "$3" == --slurp && "$4" == repos/owner/hl/commits/sync-head/statuses ]] || return 1
+            cat "$test_dir/statuses.json"
+            ;;
         'api repos/owner/hl/pulls/'*)
             [[ "$3" == --jq ]] || return 1
             jq -r "$4" "$test_dir/${2##*/}.json"
@@ -39,10 +52,6 @@ gh() {
                     {mode: $entry[0], type: $entry[1], sha: $entry[2], path: .[1]})
                 )} | if $duplicate then .tree += [.tree[0]] else . end'
             ;;
-        'api --paginate')
-            [[ "$3" == --slurp && "$4" == repos/owner/hl/commits/sync-head/statuses ]] || return 1
-            cat "$test_dir/statuses.json"
-            ;;
         'api --silent')
             [[ "$3" == --method && "$6" == -f ]] || return 1
             case "$4 $5 $7" in
@@ -55,6 +64,13 @@ gh() {
                     [[ "${5##*/}" != "${FAIL_EDIT:-}" ]]
                     ;;
                 'POST repos/owner/hl/issues/'*'/comments body='*)
+                    if [[ "$5" == */13/comments ]]; then
+                        [[ "$7" == 'body=<!-- hl-assignment -->'* ]] || return 1
+                        jq -n --arg body "${7#body=}" '[{id:123,user:{login:"github-actions[bot]"},body:$body}]' > "$test_dir/notice"
+                        if [[ -n "${ASSIGN_ON_POST:-}" ]]; then
+                            cp "$test_dir/issue-21.json" "$test_dir/issue-22.json"
+                        fi
+                    fi
                     local issue_path=${5%/comments}
                     printf 'comment %s\n' "${issue_path##*/}"
                     ;;
@@ -125,6 +141,117 @@ FAIL_CLOSE=2 bash "$script" owner/hl 2 > "$test_dir/actual" || status=$?
 diff -u - "$test_dir/actual" <<'EOF'
 close 2
 EOF
+
+# First contributions need an open issue assigned to the author, on every base.
+# The child routing script calls this exported test double.
+# shellcheck disable=SC2329
+curl() {
+    local issue=${!#}
+    if [[ "${EDIT_DURING_LOOKUP:-}" == revoke && "$issue" == */21 ]]; then
+        jq '.body = "Issue: #22"' "$test_dir/13.json" > "$test_dir/edited"
+        mv "$test_dir/edited" "$test_dir/13.json"
+    elif [[ "${EDIT_DURING_LOOKUP:-}" =~ ^(correct|replace|summary|churn)$ && "$issue" == */22 && -s "$test_dir/notice" ]] &&
+        jq -e 'length > 0' "$test_dir/notice" >/dev/null; then
+        jq --arg mode "$EDIT_DURING_LOOKUP" '
+            if $mode == "correct" then .body = "Issue: #21"
+            elif $mode == "replace" then .body = "Issue: #23"
+            elif $mode == "summary" then .body = "Summary\nIssue: #22"
+            else .body += "\nEdit" end
+        ' "$test_dir/13.json" > "$test_dir/edited"
+        mv "$test_dir/edited" "$test_dir/13.json"
+    fi
+    case "${issue##*/}" in
+        999) printf '503' ;;
+        998) printf '404' ;;
+        997)
+            local option
+            for option in "$@"; do
+                if [[ "$option" == --location || "$option" == --location-trusted || "$option" =~ ^-[^-]*L ]]; then
+                    cat "$test_dir/issue-21.json"
+                    printf '200'
+                    return
+                fi
+            done
+            printf '301'
+            ;;
+        996) printf '410' ;;
+        *) cat "$test_dir/issue-${issue##*/}.json"; printf '200' ;;
+    esac
+}
+export -f curl
+export GH_TOKEN=fake GITHUB_API_URL=https://example.invalid
+
+screen() {
+    jq --arg body "$1" --arg association "${2:-FIRST_TIME_CONTRIBUTOR}" '
+        .body = $body | .author_association = $association | .user = {id: 42, type: "User"}
+    ' "$test_dir/6.json" > "$test_dir/13.json"
+    bash "$script" owner/hl 13 screen
+}
+
+jq -n '{state:"open",assignees:[{id:42}]}' > "$test_dir/issue-21.json"
+jq -n '{state:"open",assignees:[{id:7}]}' > "$test_dir/issue-22.json"
+jq '.state = "closed"' "$test_dir/issue-21.json" > "$test_dir/issue-23.json"
+jq '.pull_request = {}' "$test_dir/issue-21.json" > "$test_dir/issue-24.json"
+{
+    screen $'Summary\r\nCloses: #21\r\n'
+    screen 'Issue: #21' FIRST_TIMER
+    screen 'Issue: none' CONTRIBUTOR
+} > "$test_dir/actual"
+[[ ! -s "$test_dir/actual" ]]
+for body in 'Issue: #996' 'Issue: #997' 'Issue: #998' 'Issue: none' 'Fixes #21' 'Issue: #22' 'Issue: #23' 'Issue: #24' $'Issue: #21\nCloses: #22'; do
+    rm -f "$test_dir/notice"
+    screen "$body" > "$test_dir/actual"
+    diff -u - "$test_dir/actual" <<'EOF'
+comment 13
+close 13
+EOF
+done
+# An API failure must leave the submission alone.
+status=0
+screen 'Issue: #999' > "$test_dir/actual" || status=$?
+[[ "$status" != 0 && ! -s "$test_dir/actual" ]]
+
+rm -f "$test_dir/notice"
+status=0
+FAIL_CLOSE=13 screen 'Issue: none' FIRST_TIMER > "$test_dir/actual" || status=$?
+[[ "$status" == 1 ]]
+screen 'Issue: none' FIRST_TIMER >> "$test_dir/actual"
+diff -u - "$test_dir/actual" <<'EOF'
+comment 13
+close 13
+close 13
+EOF
+EVENT=reopened screen 'Issue: none' FIRST_TIMER > "$test_dir/actual"
+[[ ! -s "$test_dir/actual" ]]
+rm -f "$test_dir/notice"
+EDIT_DURING_LOOKUP=revoke screen 'Issue: #21' > "$test_dir/actual"
+diff -u - "$test_dir/actual" <<'EOF'
+comment 13
+close 13
+EOF
+rm -f "$test_dir/notice"
+EDIT_DURING_LOOKUP=correct screen $'Issue: #21\nIssue: #22' > "$test_dir/actual"
+[[ "$(cat "$test_dir/actual")" == "comment 13" ]]
+rm -f "$test_dir/notice"
+EDIT_DURING_LOOKUP=replace screen 'Issue: #22' > "$test_dir/actual"
+diff -u - "$test_dir/actual" <<'EOF'
+comment 13
+close 13
+EOF
+rm -f "$test_dir/notice"
+EDIT_DURING_LOOKUP=summary screen 'Issue: #22' > "$test_dir/actual"
+diff -u - "$test_dir/actual" <<'EOF'
+comment 13
+close 13
+EOF
+status=0
+EDIT_DURING_LOOKUP=churn screen 'Issue: #22' > "$test_dir/actual" || status=$?
+[[ "$status" == 1 && ! -s "$test_dir/actual" ]]
+rm -f "$test_dir/notice"
+ASSIGN_ON_POST=true screen 'Issue: #22' > "$test_dir/actual"
+[[ "$(cat "$test_dir/actual")" == "comment 13" ]]
+unset -f curl
+unset GH_TOKEN GITHUB_API_URL
 
 export GITHUB_REPOSITORY=owner/hl
 export GITHUB_EVENT_PATH="$test_dir/sync-event.json"
